@@ -116,6 +116,7 @@ struct HilMapMeta {
     // followed by scene_id_len bytes of scene_id (UTF-8, no null terminator)
     // followed by checksum_len bytes of checksum (UTF-8, no null terminator)
 };
+#pragma pack(pop)
 
 static_assert(sizeof(HilMapMeta) == 16, "HilMapMeta must be 16 bytes");
 

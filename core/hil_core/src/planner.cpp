@@ -63,7 +63,17 @@ PlanResult Planner::plan(
     
     VehicleState sim_state = current_state;
     double t = 0.0;
-    double v_target = lookahead.speed;  // use lookahead waypoint speed
+    // Target velocity: prefer the externally commanded target (from SPEED_CMD);
+    // fall back to the lookahead waypoint's own speed limit when the command is
+    // absent/zero (hdmaps frequently carry no per-point speed).
+    double v_target = target_velocity_;
+    if (v_target <= 0.0) {
+        v_target = lookahead.speed;
+    }
+    if (v_target < 0.05) {
+        // No meaningful speed command: hold still rather than pretend to cruise.
+        v_target = 0.0;
+    }
     
     // Simulate for preview_distance / v_target seconds (or max 100 steps)
     int max_steps = 100;

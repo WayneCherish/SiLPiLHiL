@@ -13,6 +13,7 @@
 #include "hil_transport/transport.hpp"
 #include "hil_transport/protocol.hpp"
 #include <algorithm>
+#include <cmath>
 #include "hil_transport/codec.hpp"
 #include "hil_core/types.hpp"
 #include "hil_core/vehicle_model.hpp"
@@ -68,30 +69,26 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Send MAP_REQUEST to map editor on startup (port = peer_port + 1 = 5501).
-    // The map editor responds with GLOBAL_TRAJ + MAP_META.
+    // Send MAP_REQUEST to the map editor on startup (peer_port + 1 = 5501).
+    // The map editor replies with GLOBAL_TRAJ + MAP_META to the *source address
+    // of the request*, so we send it through the SAME socket the main loop
+    // listens on (local_port). Otherwise the reply lands on a different port
+    // that the main loop never reads, and the trajectory is silently dropped.
+    // We temporarily repoint the transport's peer to the map editor port, send,
+    // then restore the normal peer for VEHICLE_STATE/CONTROL_CMD replies.
     {
-        TransportConfig map_editor_cfg;
-        map_editor_cfg.local_ip = "0.0.0.0";
-        map_editor_cfg.local_port = local_port + 1;  // use separate local port for map request
-        map_editor_cfg.peer_ip = peer_ip;
-        map_editor_cfg.peer_port = peer_port + 1;    // map editor listens on 5501
-        map_editor_cfg.source_id = 2;  // lower computer
-        UdpTransport map_transport(map_editor_cfg);
-        if (map_transport.is_open()) {
-            HilMapRequest req{};
-            req.request_id = 1;  // first request
-            req.ts_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            HilHeader req_hdr = make_header(MsgType::MAP_REQUEST, 2, 0, req.ts_us);
-            map_transport.send(req_hdr, &req, sizeof(req));
-            std::cout << "[MAP_REQUEST] Sent to " << peer_ip << ":" << (peer_port + 1)
-                      << " request_id=" << req.request_id << std::endl;
-            map_transport.close();
-        } else {
-            std::cerr << "[MAP_REQUEST] WARNING: Failed to open transport to map editor: "
-                      << map_transport.error_string() << std::endl;
-        }
+        HilMapRequest req{};
+        req.request_id = 1;
+        req.ts_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        HilHeader req_hdr = make_header(MsgType::MAP_REQUEST, 2, 0, req.ts_us);
+        auto saved_ip = transport.config().peer_ip;
+        auto saved_port = transport.config().peer_port;
+        transport.setPeer(peer_ip, static_cast<uint16_t>(peer_port + 1));
+        transport.send(req_hdr, &req, sizeof(req));
+        transport.setPeer(saved_ip, saved_port);
+        std::cout << "[MAP_REQUEST] Sent to " << peer_ip << ":" << (peer_port + 1)
+                  << " request_id=" << req.request_id << std::endl;
     }
 
     // Initialize hil_core modules
@@ -143,6 +140,14 @@ int main(int argc, char** argv) {
                     HilGlobalTraj gh{};
                     std::memcpy(&gh, payload_buf.data(), sizeof(HilGlobalTraj));
 
+                    // Bounds-check: ensure the payload actually contains `count` points.
+                    const size_t needed = sizeof(HilGlobalTraj) +
+                        static_cast<size_t>(gh.count) * sizeof(HilTrajPoint);
+                    if (payload_len < needed) {
+                        std::cerr << "[GLOBAL_TRAJ] payload truncated: need " << needed
+                                  << " bytes, got " << payload_len
+                                  << " (count=" << gh.count << "). Skipping.\n";
+                    } else {
                     GlobalTrajectory traj;
                     traj.interval_m = gh.interval_m;
                     if (gh.count > 0 && gh.count < 100000) {
@@ -166,15 +171,32 @@ int main(int argc, char** argv) {
                     planner.setGlobalTrajectory(traj);
                     std::cout << "[GLOBAL_TRAJ] Received " << gh.count << " waypoints, total_length="
                               << traj_store.totalLength() << " m" << std::endl;
+
+                    // Initialize the vehicle pose onto the first trajectory waypoint so the
+                    // consistency comparison starts on the path instead of at the world origin.
+                    if (!traj.waypoints.empty() && current_state.v == 0.0) {
+                        const auto& wp0 = traj.waypoints.front();
+                        current_state.x = wp0.x;
+                        current_state.y = wp0.y;
+                        current_state.theta = wp0.yaw;
+                        std::cout << "[INIT] Vehicle snapped to trajectory start: x=" << wp0.x
+                                  << " y=" << wp0.y << " theta=" << wp0.yaw << std::endl;
+                    }
                     if (!map_meta_seen) {
                         std::cout << "[MAP_SYNC] WARNING: GLOBAL_TRAJ received before MAP_META; "
                                   << "cannot verify all ends loaded the same map" << std::endl;
+                    }
                     }
 
                 } else if (msg_type == MsgType::SPEED_CMD && payload_len >= sizeof(HilSpeedCmd)) {
                     HilSpeedCmd cmd{};
                     std::memcpy(&cmd, payload_buf.data(), sizeof(HilSpeedCmd));
                     speed_ctrl.setTargetSpeed(cmd.target_speed, cmd.enable != 0);
+                    // Drive the planner's target velocity from the speed command.
+                    // When disabled, target velocity is 0 (planner falls back to
+                    // the waypoint's own speed limit).
+                    planner.setTargetVelocity(cmd.enable != 0 ? cmd.target_speed : 0.0);
+                    controller.set_target_velocity(cmd.enable != 0 ? cmd.target_speed : 0.0);
                     std::cout << "[SPEED_CMD] target=" << cmd.target_speed
                               << " m/s enable=" << static_cast<int>(cmd.enable) << std::endl;
 
@@ -221,7 +243,14 @@ int main(int argc, char** argv) {
         if (traj_store.isValid()) {
             // Plan local trajectory
             std::vector<TrajPoint> local_traj;
-            PlanResult result = planner.plan(current_state, local_traj, 10.0, dt);
+            // Preview distance is speed-adaptive: a fixed 10 m lookahead is far
+            // too short once the vehicle exceeds ~3 m/s on this map (which has
+            // tight ~4 m radius curves), so pure pursuit cuts corners and the
+            // lateral error grows until it FAILs. Scale the preview with speed
+            // (clamped to a sane band) so tracking stays stable at higher speed.
+            double preview_distance = std::clamp(
+                2.0 + 1.5 * std::fabs(current_state.v), 4.0, 20.0);
+            PlanResult result = planner.plan(current_state, local_traj, preview_distance, dt);
             
             if (result == PlanResult::GOAL_REACHED) {
                 // Stop or slow down at goal
@@ -230,11 +259,16 @@ int main(int argc, char** argv) {
                 // Compute control command from first trajectory point
                 ControlCmd cmd = controller.computeControl(current_state, local_traj[0], dt);
                 
-                // Apply speed limit if enabled
+                // The planner already targets the commanded velocity (set via
+                // planner.setTargetVelocity from SPEED_CMD), so the controller's
+                // accel command naturally drives the car toward it. We only apply
+                // a hard speed ceiling here as a safety cap when enabled, without
+                // fighting the planner's own acceleration command.
                 if (speed_ctrl.enabled()) {
-                    double limited_v = speed_ctrl.limitVelocity(cmd.accel);
-                    cmd.accel = (limited_v - current_state.v) / dt;
-                    cmd.accel = std::clamp(cmd.accel, -vehicle_cfg.max_accel, vehicle_cfg.max_accel);
+                    double vmax = speed_ctrl.targetSpeed();
+                    if (current_state.v > vmax && cmd.accel > 0.0) {
+                        cmd.accel = 0.0;  // do not accelerate past the commanded cap
+                    }
                 }
                 
                 // Step vehicle kinematics

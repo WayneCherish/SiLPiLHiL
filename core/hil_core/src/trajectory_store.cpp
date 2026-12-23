@@ -65,7 +65,6 @@ Waypoint TrajectoryStore::interpolateAtS(double s) const {
             result.yaw = wp0.yaw + t * (wp1.yaw - wp0.yaw);
             result.speed = wp0.speed + t * (wp1.speed - wp0.speed);
             result.s = s;
-            result.segment_id = wp0.segment_id;
             result.reverse = wp0.reverse;
             return result;
         }
@@ -102,7 +101,6 @@ void TrajectoryStore::interpolate(double interval_m) {
             wp.z = wp0.z + t * (wp1.z - wp0.z);
             wp.yaw = wp0.yaw + t * (wp1.yaw - wp0.yaw);
             wp.speed = wp0.speed + t * (wp1.speed - wp0.speed);
-            wp.segment_id = wp0.segment_id;
             wp.reverse = wp0.reverse;
             interpolated.push_back(wp);
         }

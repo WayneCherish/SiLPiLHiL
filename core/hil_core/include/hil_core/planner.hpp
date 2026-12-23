@@ -30,6 +30,10 @@ public:
         double preview_distance = 10.0,  // meters ahead to plan
         double dt = 0.1                  // time step for trajectory generation
     );
+
+    // Default preview distance (m) when the caller does not override it.
+    // The caller in hil_main passes an explicit value; keep this consistent.
+    static constexpr double kDefaultPreviewDistance = 20.0;
     
     // Reset planner state
     void reset();
@@ -40,9 +44,17 @@ public:
     // Set current target waypoint index
     void setCurrentTargetIndex(size_t idx) { current_target_idx_ = idx; }
 
+    // Target velocity (m/s) that the planned local trajectory should aim for.
+    // The hdmap per-point speed is often absent, so the lower computer drives
+    // this from the received SPEED_CMD via SpeedController. Default 0 keeps the
+    // old behaviour (follow waypoint speed only).
+    void setTargetVelocity(double v) { target_velocity_ = v; }
+    double targetVelocity() const { return target_velocity_; }
+
 private:
     GlobalTrajectory global_traj_;
     size_t current_target_idx_{0};
+    double target_velocity_{0.0};
     
     // Internal: find lookahead point on trajectory
     Waypoint findLookaheadPoint(double x, double y, double lookahead_dist) const;

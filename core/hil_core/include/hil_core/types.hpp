@@ -20,7 +20,6 @@ struct Waypoint {
     double yaw{0.0};      // heading direction (rad, ENU: 0=east, CCW positive)
     double speed{0.0};    // speed limit (m/s)
     double s{0.0};        // cumulative arc length
-    std::string segment_id;
     bool reverse{false};
 };
 
